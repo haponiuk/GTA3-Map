@@ -1,0 +1,6 @@
+*.obj
+*.lib
+*.exp
+*.log
+*.bak
+*.asi
