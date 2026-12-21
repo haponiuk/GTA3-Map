@@ -1,6 +1,6 @@
-# SteamMapIII
+# GTA 3 Map
 
-A full-screen map for **GTA III, Steam version**, as an ASI plugin. It needs no downgrade to 1.0.
+A full-screen map mod for **GTA III, Steam version**, as an ASI plugin (`SteamMapIII.asi`). It needs no downgrade to 1.0.
 
 ## Features
 
