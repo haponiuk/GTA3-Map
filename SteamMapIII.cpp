@@ -2,7 +2,8 @@
 // SteamMapIII - full-screen map for GTA III (Steam version only).
 // M = open/close map, WASD/arrows or left-drag = move, wheel/Q/E/+/-/PgUp/PgDn = zoom,
 // left click/Enter/Space = marker at cursor, right click/Backspace/Delete = remove marker,
-// C/Home = centre on player.
+// C/Home = centre on player, 1-5 or click on the legend = show/hide weapons, health,
+// armour, bribes, hidden packages.
 //
 // Uses only Steam-version addresses from plugin-sdk (DK22Pac). Does nothing on other exes.
 
@@ -99,6 +100,21 @@ static const int PLAYERPED_SIZE = 0x5F0, PED_TYPE = 0x32C, PED_VEHICLE = 0x310, 
 static const float MAP_MIN_X = -1700, MAP_MAX_X = 1700, MAP_MIN_Y = -1800, MAP_MAX_Y = 437.5f;
 static const float DAM_MIN_X = -1414, DAM_MAX_X = -867, DAM_MAX_Y = 906;
 enum { BLIP_COLOUR_MAGENTA = 5 };
+
+// CPickups::aPickUps[336] (Steam address from plugin-sdk). CPickup is 0x1C bytes.
+struct CPickupLite {
+    uint8_t type; uint8_t removed; uint16_t quantity;
+    void *object; uint32_t timer;
+    uint16_t modelIndex, refIndex;
+    CVector pos;
+};
+static_assert(sizeof(CPickupLite) == 0x1C, "CPickup size");
+static const int NUM_PICKUPS = 336;
+static CPickupLite (&aPickUps)[NUM_PICKUPS] = *(CPickupLite (*)[NUM_PICKUPS])0x888D88;
+enum { PICKUP_NONE = 0 };
+// model ids from data/default.ide and data/maps/generic.ide
+enum { MI_WEAPON_FIRST = 170, MI_WEAPON_LAST = 183, MI_PACKAGE = 1321, MI_HEALTH = 1362,
+       MI_BODYARMOUR = 1364, MI_BRIBE = 1383 };
 
 // ---------------------------------------------------------------- state
 static bool   g_open = false;
@@ -285,6 +301,169 @@ static void Rect(float x1, float y1, float x2, float y2, CRGBA c) {
 
 static CVector2D PlayerPos();
 
+// ---------------------------------------------------------------- pixel font and icons
+// The Steam exe has no known CFont addresses, so the legend uses a small 5x7 bitmap font
+// drawn with rectangles. Each row is 5 bits, the leftmost pixel in bit 4.
+struct Glyph { wchar_t ch; uint8_t rows[7]; };
+static const Glyph FONT[] = {
+    { L'0', { 0x0E,0x11,0x13,0x15,0x19,0x11,0x0E } }, { L'1', { 0x04,0x0C,0x04,0x04,0x04,0x04,0x0E } },
+    { L'2', { 0x0E,0x11,0x01,0x02,0x04,0x08,0x1F } }, { L'3', { 0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E } },
+    { L'4', { 0x02,0x06,0x0A,0x12,0x1F,0x02,0x02 } }, { L'5', { 0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E } },
+    { L'6', { 0x06,0x08,0x10,0x1E,0x11,0x11,0x0E } }, { L'7', { 0x1F,0x01,0x02,0x04,0x08,0x08,0x08 } },
+    { L'8', { 0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E } }, { L'9', { 0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C } },
+    { L'-', { 0x00,0x00,0x00,0x1F,0x00,0x00,0x00 } }, { L'\'',{ 0x04,0x04,0x08,0x00,0x00,0x00,0x00 } },
+    { L'А', { 0x0E,0x11,0x11,0x1F,0x11,0x11,0x11 } }, { L'Б', { 0x1F,0x10,0x10,0x1E,0x11,0x11,0x1E } },
+    { L'В', { 0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E } }, { L'Д', { 0x06,0x0A,0x0A,0x0A,0x0A,0x1F,0x11 } },
+    { L'З', { 0x0E,0x11,0x01,0x06,0x01,0x11,0x0E } }, { L'И', { 0x11,0x11,0x13,0x15,0x19,0x11,0x11 } },
+    { L'І', { 0x0E,0x04,0x04,0x04,0x04,0x04,0x0E } }, { L'К', { 0x11,0x12,0x14,0x18,0x14,0x12,0x11 } },
+    { L'Л', { 0x07,0x09,0x09,0x09,0x09,0x09,0x11 } }, { L'Н', { 0x11,0x11,0x11,0x1F,0x11,0x11,0x11 } },
+    { L'О', { 0x0E,0x11,0x11,0x11,0x11,0x11,0x0E } }, { L'П', { 0x1F,0x11,0x11,0x11,0x11,0x11,0x11 } },
+    { L'Р', { 0x1E,0x11,0x11,0x1E,0x10,0x10,0x10 } }, { L'У', { 0x11,0x11,0x11,0x0F,0x01,0x11,0x0E } },
+    { L'Х', { 0x11,0x11,0x0A,0x04,0x0A,0x11,0x11 } }, { L'Ш', { 0x15,0x15,0x15,0x15,0x15,0x15,0x1F } },
+    { L'Я', { 0x0F,0x11,0x11,0x0F,0x05,0x09,0x11 } },
+};
+
+// Draws a bitmap of 'w' pixels per row (leftmost pixel in the highest bit), merging runs.
+static void DrawBits(const uint8_t *rows, int w, int h, float x, float y, float u, CRGBA c) {
+    for (int r = 0; r < h; r++) {
+        int col = 0;
+        while (col < w) {
+            if (!(rows[r] >> (w - 1 - col) & 1)) { col++; continue; }
+            int start = col;
+            while (col < w && (rows[r] >> (w - 1 - col) & 1)) col++;
+            Rect(x + start * u, y + r * u, x + col * u, y + (r + 1) * u, c);
+        }
+    }
+}
+
+static float TextWidth(const wchar_t *s, float u) { return wcslen(s) * 6.0f * u - u; }
+
+static void MapText(const wchar_t *s, float x, float y, float u, CRGBA c) {
+    for (; *s; s++, x += 6.0f * u) {
+        for (const Glyph &g : FONT)
+            if (g.ch == *s) { DrawBits(g.rows, 5, 7, x, y, u, c); break; }
+    }
+}
+
+// 7x7 icons, drawn on a dark square
+static const uint8_t ICON_GUN[7]     = { 0x00,0x7F,0x7F,0x70,0x60,0x60,0x00 };
+static const uint8_t ICON_CROSS[7]   = { 0x1C,0x1C,0x7F,0x7F,0x7F,0x1C,0x1C };
+static const uint8_t ICON_SHIELD[7]  = { 0x7F,0x7F,0x7F,0x7F,0x3E,0x1C,0x08 };
+static const uint8_t ICON_STAR[7]    = { 0x08,0x08,0x7F,0x3E,0x1C,0x36,0x41 };
+static const uint8_t ICON_PACKAGE[7] = { 0x7F,0x41,0x7F,0x49,0x49,0x49,0x7F };
+
+struct PickupCategory {
+    const wchar_t *name; const uint8_t *icon; CRGBA colour; bool on;
+    int count;                              // pickups of this kind on the map (this frame)
+    float hx1, hy1, hx2, hy2;               // legend row, for mouse clicks
+};
+enum { CAT_WEAPON, CAT_HEALTH, CAT_ARMOUR, CAT_BRIBE, CAT_PACKAGE, CAT_COUNT };
+static PickupCategory g_cats[CAT_COUNT] = {
+    { L"ЗБРОЯ",    ICON_GUN,     { 255, 150,  40, 255 }, true  },
+    { L"ЗДОРОВ'Я", ICON_CROSS,   { 255,  70,  70, 255 }, true  },
+    { L"БРОНЯ",    ICON_SHIELD,  {  90, 170, 255, 255 }, true  },
+    { L"ХАБАРІ",   ICON_STAR,    { 255, 220,  40, 255 }, true  },
+    { L"ПАКУНКИ",  ICON_PACKAGE, { 110, 220, 110, 255 }, false },   // hidden packages: off by default
+};
+
+static int PickupCategoryOf(const CPickupLite &p) {
+    if (p.type == PICKUP_NONE || p.removed) return -1;   // free slot, or picked up and not back yet
+    int m = p.modelIndex;
+    if (m >= MI_WEAPON_FIRST && m <= MI_WEAPON_LAST) return CAT_WEAPON;
+    if (m == MI_HEALTH)     return CAT_HEALTH;
+    if (m == MI_BODYARMOUR) return CAT_ARMOUR;
+    if (m == MI_BRIBE)      return CAT_BRIBE;
+    if (m == MI_PACKAGE)    return CAT_PACKAGE;
+    return -1;
+}
+
+static void DrawIcon(const PickupCategory &c, float x, float y, float u, uint8_t alpha) {
+    float h = 4.5f * u;                     // 7 px icon + 1 px border on each side, centred
+    Rect(x - h - 1, y - h - 1, x + h + 1, y + h + 1, CRGBA{ 0, 0, 0, alpha });
+    Rect(x - h, y - h, x + h, y + h, CRGBA{ 25, 25, 30, alpha });
+    CRGBA col = c.colour; col.a = alpha;
+    DrawBits(c.icon, 7, 7, x - 3.5f * u, y - 3.5f * u, u, col);
+}
+
+static bool InVisibleMap(float x, float y) {
+    if (x < MAP_MIN_X || x > MAP_MAX_X || y < MAP_MIN_Y) return false;
+    if (y <= MAP_MAX_Y) return true;
+    return x >= DAM_MIN_X && x <= DAM_MAX_X && y <= DAM_MAX_Y;
+}
+
+static void LogPickups() {
+    int byCat[CAT_COUNT] = {}, used = 0;
+    __try {
+        for (int i = 0; i < NUM_PICKUPS; i++) {
+            if (aPickUps[i].type != PICKUP_NONE) used++;
+            int c = PickupCategoryOf(aPickUps[i]);
+            if (c >= 0) byCat[c]++;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("pickups: read failed"); return; }
+    Log("pickups: %d slots used; weapons %d, health %d, armour %d, bribes %d, packages %d",
+        used, byCat[0], byCat[1], byCat[2], byCat[3], byCat[4]);
+}
+
+// Returns true if the click hit a legend row (and toggled it).
+static bool LegendClick(float x, float y) {
+    for (PickupCategory &c : g_cats)
+        if (x >= c.hx1 && x <= c.hx2 && y >= c.hy1 && y <= c.hy2) { c.on = !c.on; return true; }
+    return false;
+}
+
+static void DrawPickups(float W, float H, float s, float cx, float cy) {
+    for (PickupCategory &c : g_cats) c.count = 0;
+    float u = floorf(H / 1080.0f * 2.0f + 0.5f);
+    if (u < 1) u = 1;
+    if (g_zoom >= 3.0f) u += 1;                             // a bit bigger when zoomed in
+    float pad = 6.0f * u;
+    for (int i = 0; i < NUM_PICKUPS; i++) {
+        const CPickupLite &p = aPickUps[i];
+        int cat = PickupCategoryOf(p);
+        if (cat < 0 || !InVisibleMap(p.pos.x, p.pos.y)) continue;
+        g_cats[cat].count++;
+        if (!g_cats[cat].on) continue;
+        float x = W * 0.5f + (p.pos.x - cx) * s, y = H * 0.5f - (p.pos.y - cy) * s;
+        if (x < -pad || x > W + pad || y < -pad || y > H + pad) continue;
+        DrawIcon(g_cats[cat], x, y, u, 255);
+    }
+}
+
+static void DrawLegend(float W, float H) {
+    float u = floorf(H / 1080.0f * 2.0f + 0.5f);
+    if (u < 1) u = 1;
+    float rowH = 12.0f * u, x0 = 14.0f * u, iconX = x0 + 6.0f * u;
+    float textX = iconX + 8.0f * u;
+    // widest row: "5 ЗДОРОВ'Я 123"
+    float w = 0;
+    wchar_t buf[64];
+    for (const PickupCategory &c : g_cats) {
+        swprintf(buf, 64, L"%ls %d", c.name, c.count);
+        float tw = TextWidth(buf, u) + 8.0f * u;
+        if (tw > w) w = tw;
+    }
+    const wchar_t *hint = L"КЛАВІШІ 1-5";
+    float hintW = TextWidth(hint, u);
+    float boxW = (textX - x0) + w + 6.0f * u;
+    if (hintW + 12.0f * u > boxW) boxW = hintW + 12.0f * u;
+    float boxH = rowH * (CAT_COUNT + 1) + 8.0f * u;
+    float y0 = H - boxH - 14.0f * u;
+    Rect(x0 - 6.0f * u, y0, x0 - 6.0f * u + boxW, y0 + boxH, CRGBA{ 0, 0, 0, 170 });
+
+    float y = y0 + 6.0f * u;
+    for (int i = 0; i < CAT_COUNT; i++, y += rowH) {
+        PickupCategory &c = g_cats[i];
+        uint8_t a = c.on ? 255 : 90;
+        wchar_t key[2] = { wchar_t(L'1' + i), 0 };
+        MapText(key, x0 - 2.0f * u, y + 2.0f * u, u, CRGBA{ 200, 200, 200, a });
+        DrawIcon(c, iconX + 4.5f * u, y + 5.5f * u, u, a);
+        swprintf(buf, 64, L"%ls %d", c.name, c.count);
+        MapText(buf, textX + 4.0f * u, y + 2.0f * u, u, CRGBA{ 255, 255, 255, a });
+        c.hx1 = x0 - 6.0f * u; c.hx2 = c.hx1 + boxW; c.hy1 = y; c.hy2 = y + rowH;
+    }
+    MapText(hint, x0, y + 3.0f * u, u, CRGBA{ 160, 160, 160, 255 });
+}
+
 // ---------------------------------------------------------------- map logic
 static float MapScale(float H) { return g_zoom * (H / (MAP_MAX_Y - MAP_MIN_Y + 150.0f)); }
 
@@ -302,6 +481,7 @@ static void OpenMap() {
     int loaded = 0;
     for (int i = 0; i < 64; i++) if (GetRadarTexture(i)) loaded++;
     Log("map opened: player %.1f %.1f, %d/64 tiles loaded", pp.x, pp.y, loaded);
+    LogPickups();
 }
 
 static void CloseMap(bool restorePause) {
@@ -365,7 +545,8 @@ static void HandleInput(float dt) {
         }
     }
     if (lUp && g_lHeld) {
-        if (!g_dragging) PlaceMarker(WorldX(g_curX), WorldY(g_curY));   // click = marker under cursor
+        if (!g_dragging && !LegendClick(g_curX, g_curY))                // legend row = toggle it
+            PlaceMarker(WorldX(g_curX), WorldY(g_curY));                 // click = marker under cursor
         g_lHeld = g_dragging = false;
     }
     if (rDown) RemoveMarker();                              // right click = remove marker
@@ -398,6 +579,8 @@ static void HandleInput(float dt) {
     if (Pressed(VK_RETURN) | Pressed(VK_SPACE)) PlaceMarker(WorldX(g_curX), WorldY(g_curY));
     if (Pressed(VK_BACK) | Pressed(VK_DELETE))  RemoveMarker();
     if (Pressed('C') | Pressed(VK_HOME)) { CVector2D pp = PlayerPos(); g_cx = pp.x; g_cy = pp.y; }
+    for (int i = 0; i < CAT_COUNT; i++)                                  // 1-5 = show/hide a pickup kind
+        if (Pressed('1' + i) | Pressed(VK_NUMPAD1 + i)) g_cats[i].on = !g_cats[i].on;
 }
 
 // Player (or player's vehicle) position and heading, read from the ped pool.
@@ -460,6 +643,10 @@ static void DrawMapOverlay() {
     Rect(SX(-2000), SY(DAM_MAX_Y), SX(DAM_MIN_X), SY(MAP_MAX_Y), sea);
     Rect(SX(DAM_MAX_X), SY(DAM_MAX_Y), SX(2000), SY(MAP_MAX_Y), sea);
 
+    // pickups: weapons, health, armour, bribes, packages (under the blips)
+    __try { DrawPickups(W, H, s, g_cx, g_cy); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+
     // blips: mission markers, contacts, icons
     for (int i = 0; i < 32; i++) {
         const tRadarTrace &t = ms_RadarTrace[i];
@@ -500,6 +687,8 @@ static void DrawMapOverlay() {
             Rect(x - 7, y - 7, x + 7, y + 7, CRGBA{ 255, 255, 255, 255 });
         }
     }
+
+    DrawLegend(W, H);
 
     // cursor (mouse position; Enter/Space and left click put the marker here)
     float cx = g_curX, cy = g_curY;
